@@ -112,7 +112,9 @@ def is_valid_relay_url(url: str) -> bool:
     with a host. Bare hostnames are accepted, normalize_url() prefixes them with wss://."""
     if not isinstance(url, str):
         return False
-    url = normalize_url(url)
+    url = url.strip()
+    if '://' not in url:
+        url = 'wss://' + url
     if any(c.isspace() for c in url):
         return False
     try:
@@ -120,7 +122,4 @@ def is_valid_relay_url(url: str) -> bool:
         parts.port  # raises ValueError for an invalid port
     except ValueError:
         return False
-    if parts.scheme not in ('ws', 'wss') or not parts.hostname:
-        return False
-    # e.g. 'http://host' would have been turned into 'wss://http://host'
-    return '://' not in url[len(parts.scheme) + 3:]
+    return parts.scheme in ('ws', 'wss') and bool(parts.hostname)
