@@ -97,6 +97,7 @@ class Relay:
         self._supervisor = None  # type: Optional[asyncio.Task]
         self._tasks = set()  # type: set[asyncio.Task]
         self._closed = False
+        self._generation = 0  # bumped by restart(), an older supervisor must stop
         self._attempt = 0
         self._in_backoff = False
         self._wake_event = asyncio.Event()
@@ -104,7 +105,7 @@ class Relay:
 
     def start(self) -> None:
         assert self._supervisor is None and not self._closed
-        self._supervisor = asyncio.create_task(self._supervise())
+        self._supervisor = self._start_supervisor()
 
     async def close(self) -> None:
         if self._closed:
@@ -130,6 +131,7 @@ class Relay:
         if self._closed:
             return
         old = self._supervisor
+        self._generation += 1
         try:
             if old is not None:
                 old.cancel()
@@ -137,7 +139,7 @@ class Relay:
         finally:
             if not self._closed and self._supervisor is old:
                 self._attempt = 0
-                self._supervisor = asyncio.create_task(self._supervise())
+                self._supervisor = self._start_supervisor()
 
     def add_subscription(self, sub_id: str, filters: Sequence[dict], sink: SubscriptionSink) -> None:
         self._subs[sub_id] = (tuple(filters), sink)
@@ -178,9 +180,24 @@ class Relay:
 
     # --- supervisor ---
 
+    def _start_supervisor(self) -> asyncio.Task:
+        task = asyncio.create_task(self._supervise())
+        task.add_done_callback(self._on_supervisor_done)
+        return task
+
+    def _on_supervisor_done(self, task: asyncio.Task) -> None:
+        if not task.cancelled() and task.exception() is not None:
+            self.log.error(f"{self.url}: connection supervisor died", exc_info=task.exception())
+
     async def _supervise(self) -> None:
         loop = asyncio.get_running_loop()
-        while not self._closed:
+        generation = self._generation
+
+        def superseded() -> bool:
+            # checked explicitly, as before python 3.12 asyncio.wait_for can swallow a cancellation
+            return self._closed or self._generation != generation
+
+        while not superseded():
             try:
                 ws = await self._connect_once()
             except asyncio.CancelledError:
@@ -190,6 +207,9 @@ class Relay:
                 self.first_attempt_done.set()
                 await self._backoff()
                 continue
+            if superseded():
+                await self._close_ws(ws)
+                return
             connected_at = loop.time()
             try:
                 await self._on_open(ws)
@@ -201,8 +221,10 @@ class Relay:
                 self.log.debug(f"{self.url}: connection lost: {e!r}")
             finally:
                 self.first_attempt_done.set()
-                self._on_socket_closed(ws)
-                await self._close_ws(ws)
+                try:
+                    self._on_socket_closed(ws)
+                finally:
+                    await self._close_ws(ws)
             if loop.time() - connected_at >= self.BACKOFF_RESET_AFTER_SEC:
                 self._attempt = 0
             await self._backoff()
@@ -229,10 +251,10 @@ class Relay:
             if sub_id not in self._subs:  # removed while we were replaying
                 continue
             await self._send(["REQ", sub_id, *filters], ws=ws)
-            sink.on_req_sent(self.url)
+            self._notify(sink.on_req_sent, self.url)
         self.connected.set()
         self.log.info(f"connected to {self.url}")
-        self._on_state_change()
+        self._notify(self._on_state_change)
 
     def _on_socket_closed(self, ws: 'ClientWebSocketResponse') -> None:
         if self._ws is not ws:
@@ -245,10 +267,10 @@ class Relay:
                 fut.set_result((False, 'disconnected'))
         self._pending_oks.clear()
         for _filters, sink in list(self._subs.values()):
-            sink.on_disconnected(self.url)
+            self._notify(sink.on_disconnected, self.url)
         if was_connected:
             self.log.info(f"disconnected from {self.url}")
-        self._on_state_change()
+        self._notify(self._on_state_change)
 
     async def _close_ws(self, ws: 'ClientWebSocketResponse') -> None:
         try:
@@ -296,11 +318,12 @@ class Relay:
             entry = self._subs.get(message[1])
             if entry is not None:
                 # note: Event.from_json does basic validation and the (expensive) sigcheck
-                entry[1].on_event(self.url, Event.from_json(message[2]))
+                event = Event.from_json(message[2])
+                self._notify(entry[1].on_event, self.url, event)
         elif msg_type == 'EOSE':
             entry = self._subs.get(message[1])
             if entry is not None:
-                entry[1].on_eose(self.url)
+                self._notify(entry[1].on_eose, self.url)
         elif msg_type == 'OK':
             self._handle_ok(message)
         elif msg_type == 'AUTH':
@@ -345,13 +368,20 @@ class Relay:
         if entry is None:
             return
         await self._send(["REQ", sub_id, *entry[0]], ws=ws)
-        entry[1].on_req_sent(self.url)
+        self._notify(entry[1].on_req_sent, self.url)
 
     async def _send_close(self, sub_id: str, ws: 'ClientWebSocketResponse') -> None:
         try:
             await asyncio.wait_for(self._send(["CLOSE", sub_id], ws=ws), self.CLOSE_TIMEOUT_SEC)
         except Exception as e:
             self.log.debug(f"{self.url}: could not send CLOSE: {e!r}")
+
+    def _notify(self, callback: Callable, *args) -> None:
+        """Call a sink or pool callback. A bug there must not kill a connection others share."""
+        try:
+            callback(*args)
+        except Exception:
+            self.log.exception(f"{self.url}: callback {callback!r} failed")
 
     def _spawn(self, coro) -> None:
         if self._closed:

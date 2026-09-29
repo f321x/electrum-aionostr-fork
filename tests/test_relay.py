@@ -90,6 +90,7 @@ class TestRelay(RelayTestCase):
         # used to stall 5 s per bad message
         await self.wait_until(lambda: sink.events, timeout=2)
         self.assertEqual([good.id], [e.id for e in sink.events])
+        self.assertEqual(1, server.connections)  # and did not drop the connection over it
 
     async def test_restart_replaces_the_connection_and_skips_backoff(self):
         server = await self.start_relay()
