@@ -6,7 +6,7 @@ __version__ = '0.1.0'
 import time
 from typing import Optional, List, Any
 
-from .relay import Manager, Relay
+from .relay import Relay, PublishResult, PublishError
 
 
 async def get_anything(anything:str, relays=None, verbose=False, stream=False, origin='aionostr', private_key=None):

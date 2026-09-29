@@ -1,15 +1,13 @@
 import asyncio
-import secrets
 import logging
-from collections import namedtuple
-from typing import Optional, Iterable, Dict, List, Set, Any, TYPE_CHECKING, AsyncGenerator
+import random
 from dataclasses import dataclass
-import time
+from typing import Optional, Callable, Dict, Sequence, Protocol, Tuple, TYPE_CHECKING
 
-from aiohttp import ClientSession, client_exceptions
-import aiorpcx
+from aiohttp import WSMsgType
 
-from .event import Event
+from .event import Event, create_event
+from .key import PrivateKey
 from .util import normalize_url
 
 try:
@@ -22,509 +20,353 @@ except ImportError:
     dumps = json.dumps
 
 if TYPE_CHECKING:
-    from logging import Logger
     from ssl import SSLContext
-    from aiohttp_socks import ProxyConnector
-    from aiohttp import ClientWebSocketResponse
+    from aiohttp import ClientSession, ClientWebSocketResponse
 
-# Subscription used inside Relay
-Subscription = namedtuple('Subscription', ['filters','queue'])
 
-# Subscription used inside Manager,
-@dataclass
-class ManagerSubscription:
-    output_queue: asyncio.Queue  # queue collects all events from all relays
-    filters: tuple[Any, ...]  # filters used to subscribe
-    seen_events: Set[bytes]  # event ids we have seen
-    monitor: asyncio.Task # monitoring task
-    only_stored: bool
+AUTH_EVENT_KIND = 22242  # NIP-42
+
+
+@dataclass(frozen=True)
+class PublishResult:
+    url: str
+    accepted: bool
+    message: str
+
+
+class PublishError(Exception):
+    """No relay accepted the event. `results` holds what each relay answered."""
+
+    def __init__(self, results: Sequence[PublishResult], reason: str = ''):
+        self.results = list(results)
+        details = '; '.join(f"{r.url}: {r.message or 'rejected'}" for r in self.results)
+        msg = reason or 'event was not accepted by any relay'
+        super().__init__(f"{msg} ({details})" if details else msg)
+
+
+class SubscriptionSink(Protocol):
+    """Receives what one relay delivers for one subscription. Implementations must not block."""
+    def on_req_sent(self, url: str) -> None: ...
+    def on_event(self, url: str, event: Event) -> None: ...
+    def on_eose(self, url: str) -> None: ...
+    def on_disconnected(self, url: str) -> None: ...
+
 
 class Relay:
     """
-    Interact with a relay
+    One websocket connection to a relay. A single supervisor task owns the connection and
+    reconnects with backoff; subscriptions are kept and re-sent after every reconnect.
+    Created and shared by RelayPool.
     """
+    DELAY_INC_MSG_PROCESSING_SLEEP = 0.005  # seconds between messages, mitigates CPU-DoS (sigchecks)
+    MAX_MESSAGE_LEN = 64000
+    HEARTBEAT_SEC = 30.0  # aiohttp pings; a connection without pong is considered dead
+    BACKOFF_BASE_SEC = 1.0
+    BACKOFF_MAX_SEC = 300.0
+    BACKOFF_RESET_AFTER_SEC = 60.0  # connected at least this long -> backoff starts from scratch
+    WAKE_MIN_INTERVAL_SEC = 10.0  # rate limit for skipping a backoff sleep on demand
+    CLOSE_TIMEOUT_SEC = 2.0
 
-    DELAY_INC_MSG_PROCESSING_SLEEP = 0.005  # in seconds
-
-    def __init__(self, url: str, origin:str = '', private_key:str='', connect_timeout: float=1.0, log=None, ssl_context=None,
-                 proxy: Optional['ProxyConnector']=None):
-        self.log = log or logging.getLogger(__name__)
-        self.url = normalize_url(url)
-        self.proxy = proxy
-        self.client = None  # type: Optional[ClientSession]
-        self.ws = None  # type: Optional[ClientWebSocketResponse]
-        self.receive_task = None  # type: Optional[asyncio.Task]
-        self.subscriptions = {}  # type: Dict[str, Subscription]
-        self.event_adds = {}  # type: dict[str, asyncio.Future[list]]
-        self.notices = asyncio.Queue(maxsize=100)
-        self.private_key = private_key
-        self.origin = origin or url
-        self.connected = False
-        self.connect_timeout = connect_timeout
-        self.ssl_context = ssl_context
-
-    async def connect(self, taskgroup = None, retries=2):
-        if not self.client:
-            connector_owner = False if self.proxy is not None else True
-            self.client = ClientSession(connector=self.proxy, connector_owner=connector_owner)
-        for i in range(retries):
-            try:
-                self.ws = await asyncio.wait_for(
-                    self.client.ws_connect(
-                        url=self.url,
-                        origin=self.origin,
-                        ssl=self.ssl_context
-                    ),
-                    self.connect_timeout)
-            except Exception as e:
-                self.log.debug(f"Exception on connect: {e!r}")
-                if self.ws:
-                    await self.ws.close()
-                await asyncio.sleep(i ** 2)
-            except asyncio.CancelledError:
-                # the Manager might cancel the connection attempt if it takes too long, we still
-                # need to clean up the client
-                await self.client.close()
-                self.client = None
-                raise
-            else:
-                break
-        else:
-            self.log.info(f"Cannot connect to {self.url}")
-            await self.client.close()
-            self.client = None
-            return False
-        if self.receive_task is None and taskgroup:
-            self.receive_task = await taskgroup.spawn(self._receive_messages())
-        elif self.receive_task is None:
-            self.receive_task = asyncio.create_task(self._receive_messages())
-        await asyncio.sleep(0.01)
-        self.connected = True
-        self.log.info("Connected to %s", self.url)
-        return True
-
-    async def reconnect(self):
-        while not await self.connect(taskgroup=None, retries=20):
-            await asyncio.sleep(60*30)
-        for sub_id, sub in self.subscriptions.items():
-            self.log.debug("resubscribing to %s", sub.filters)
-            await self.send(["REQ", sub_id, *sub.filters])
-
-    async def close(self, taskgroup = None):
-        if self.receive_task:
-            self.receive_task.cancel() # fixme: this will cancel taskgroup
-        if self.ws:
-            if taskgroup:
-                await taskgroup.spawn(self.ws.close())
-            else:
-                await self.ws.close()
-        if self.client:
-            if taskgroup:
-                await taskgroup.spawn(self.client.close())
-            else:
-                await self.client.close()
-        self.connected = False
-
-    async def _receive_messages(self):
-        while True:
-            # sleep a bit between each message, to mitigate CPU-DOS (verifying signatures is expensive):
-            await asyncio.sleep(self.DELAY_INC_MSG_PROCESSING_SLEEP)
-            try:
-                message = await self.ws.receive_str()
-                if len(message) > 64000:
-                    self.log.debug(f"got too long message from {self.url=}: {len(message)=}")
-                    continue  # not storing or handling msg > this limit
-                message = loads(message)
-
-                self.log.debug(message)  # FIXME spammy (or at least log which relay it's coming from)
-                if message[0] == 'EVENT':
-                    sub_id = message[1]
-                    sub = self.subscriptions[sub_id]  # can raise KeyError for unknown sub_id
-                    # note: - Event.from_json will do basic validation, and sigcheck.
-                    #       - The sigcheck is expensive -- we could perhaps pre-calc the event_id,
-                    #         store a per-relay per-sub "seen" event_id set, and discard duplicates.
-                    #         To make it harder for malicious relay to CPU-DOS us.
-                    event = Event.from_json(message[2])
-                    # TODO validate if event is actually related to sub? by matching sub.filters
-                    await sub.queue.put(event)
-                elif message[0] == 'EOSE':
-                    sub_id = message[1]
-                    sub = self.subscriptions[sub_id]  # can raise KeyError for unknown sub_id
-                    await sub.queue.put(None)
-                elif message[0] == 'OK':
-                    if message[1] in self.event_adds:
-                        self.event_adds[message[1]].set_result(message)
-                elif message[0] == 'NOTICE':
-                    if self.notices.full():
-                        self.notices.get_nowait()  # remove the oldest notice to store new one
-                    self.notices.put_nowait(message[1])
-                elif message[0] == 'AUTH':
-                    await self.authenticate(message[1])
-                else:
-                    self.log.debug(f"Unknown message from relay {self.url}: {str(message)}")
-            except (IndexError, KeyError):
-                await asyncio.sleep(0.1)
-                continue
-            except asyncio.CancelledError:
-                return
-            except client_exceptions.WSMessageTypeError:  #  raised by ws.receive_str when connection is closed
-                await self.reconnect()
-            except Exception as e:
-                self.log.exception("")
-                await asyncio.sleep(5)
-
-    async def send(self, message):
-        try:
-            await self.ws.send_str(dumps(message))
-        except client_exceptions.ClientConnectionError:
-            await self.reconnect()
-            await self.ws.send_str(dumps(message))
-
-    async def add_event(self, event, check_response=False):
-        if isinstance(event, Event):
-            event = event.to_json_object()
-        event_id = event['id']
-        if check_response:
-            self.event_adds[event_id] = asyncio.Future()
-        await self.send(["EVENT", event])
-        if check_response:
-            try:
-                response = await self.event_adds[event_id]
-            finally:
-                del self.event_adds[event_id]
-            return response[1]
-        return None
-
-    async def subscribe(self, taskgroup, sub_id: str, *filters, queue=None):
-        self.subscriptions[sub_id] = Subscription(filters=filters, queue=queue or asyncio.Queue(maxsize=50))
-        await taskgroup.spawn(self.send(["REQ", sub_id, *filters]))
-        return self.subscriptions[sub_id].queue
-
-    async def unsubscribe(self, sub_id: str) -> None:
-        await self.send(["CLOSE", sub_id])
-        self.subscriptions.pop(sub_id, None)
-
-    async def authenticate(self, challenge:str):
-        if not self.private_key:
-            import warnings
-            warnings.warn("private key required to authenticate")
-            return
-        from .key import PrivateKey
-        if self.private_key.startswith('nsec'):
-            from .util import from_nip19
-            pk = from_nip19(self.private_key)['object']
-        else:
-            pk = PrivateKey(bytes.fromhex(self.private_key))
-        auth_event = Event(
-            kind=22242,
-            pubkey=pk.public_key.hex(),
-            tags=[
-                ['challenge', challenge],
-                ['relay', self.url]
-            ]
-        )
-        auth_event = auth_event.sign(pk.hex())
-        await self.send(["AUTH", auth_event.to_json_object()])
-        await asyncio.sleep(0.1)
-        return True
-
-    async def __aenter__(self):
-        await self.connect()
-        return self
-
-    async def __aexit__(self, ex_type, ex, tb):
-        await self.close()
-
-
-class Manager:
-    """
-    Manage a collection of relays
-    """
-    # time after which we assume a relay won't send us any more messages for a requested filter
-    EOSE_TIMEOUT_SEC = 60
-
-    def __init__(self,
-                 relays: Optional[Iterable[str]] = None,
-                 origin: Optional[str] = 'aionostr',
-                 private_key: Optional[str] = None,
-                 log: Optional['Logger'] = None,
-                 ssl_context: Optional['SSLContext'] = None,
-                 proxy: Optional['ProxyConnector'] = None,
-                 connect_timeout: Optional[int] = None):
-        self.log = log or logging.getLogger(__name__)
-        self._proxy = proxy
-        self._connect_timeout = connect_timeout if connect_timeout else 5 if not proxy else 10
-        self._ssl_context = ssl_context
-        self._private_key = private_key
-        self._origin = origin
-        self.relays = [Relay(
-            r,
-            origin=origin,
-            private_key=private_key,
-            log=log,
-            ssl_context=ssl_context,
-            proxy=proxy,
-            connect_timeout=self._connect_timeout)
-            for r in set([normalize_url(url) for url in relays] if relays else [])]
-        self.subscriptions = {}  # type: Dict[str, ManagerSubscription]
-        self._subscription_lock = asyncio.Lock()
-        self.connected = False
-        self._connectlock = asyncio.Lock()
-        self.taskgroup = aiorpcx.TaskGroup()
-
-    @property
-    def private_key(self):
-        return self._private_key
-
-    @private_key.setter
-    def private_key(self, pk):
-        for relay in self.relays:
-            relay.private_key = pk
-
-    def add(self, url, **kwargs):
-        self.relays.append(Relay(url, **kwargs))
-
-    @staticmethod
-    async def monitor_queues(
-        queues,
-        output: asyncio.Queue[Optional[Event]],
-        seen: Set[bytes],
-        only_stored: bool,
-    ):
-        async def func(queue):
-            while True:
-                result = await queue.get()
-                if result:
-                    eid = result.id_bytes
-                    if eid not in seen:
-                        seen.add(eid)
-                        await output.put(result)
-                else:
-                    if only_stored:  # EOSE message
-                        # put none back on queue in case we update relays during this query, so the
-                        # next monitoring task for this relay will return again here instead of waiting
-                        # for another EOSE
-                        await queue.put(None)
-                        return
-
-        tasks = [func(queue) for queue in queues]
-        try:
-            await asyncio.gather(*tasks)
-        except asyncio.CancelledError:
-            # don't shut down the output queue, we just want to update the relays
-            return
-
-        # if all tasks naturally returned (not cancelled) we got an EOSE of each relay (only_stored).
-        await output.put(None)
-        assert only_stored
-
-    async def broadcast(self, relays, func, *args, **kwargs):
-        """ returns when all tasks completed. timeout is enforced """
-        results = []
-        for relay in relays:
-            coro = asyncio.wait_for(getattr(relay, func)(*args, **kwargs), timeout=self._connect_timeout)
-            results.append(await self.taskgroup.spawn(coro))
-
-        if not results:
-            return
-        self.log.debug("Waiting for %s", func)
-        done, pending = await asyncio.wait(results, return_when=asyncio.ALL_COMPLETED)
-        for task in done:
-            try:
-                task.result()
-            except asyncio.TimeoutError:
-                pass
-            except Exception:
-                self.log.exception("Exception in broadcast task")
-        return done, pending
-
-    async def connect(self):
-        async with self._connectlock:
-            if not self.connected:
-                await self.broadcast(self.relays, 'connect', self.taskgroup)
-                self.connected = True
-                tried = len(self.relays)
-                connected = [relay for relay in self.relays if relay.connected]
-                success = len(connected)
-                self.relays = connected
-                self.log.info("Connected to %d out of %d relays", success, tried)
-
-    async def close(self):
-        await self.broadcast(self.relays, 'close', self.taskgroup)
-        await self.taskgroup.cancel_remaining()
-        self.connected = False
-        if self._proxy:
-            await self._proxy.close()
-            self._proxy = None
-
-    async def add_event(self, event):
-        """ waits until one of the tasks succeeds, or raises timeout"""
-        queue = asyncio.Queue()
-        async def _add_event(relay):
-            try:
-                result = await relay.add_event(event, check_response=True)
-            except Exception as e:
-                self.log.info(f'add_event: failed with {relay.url}')
-                return
-            await queue.put(result)
-        for relay in self.relays:
-            await self.taskgroup.spawn(_add_event(relay))
-        result = await asyncio.wait_for(queue.get(), timeout=self._connect_timeout)
-        return result
-
-    async def subscribe(self, sub_id: str, only_stored: bool, *filters) -> asyncio.Queue[Optional[Event]]:
-        """Apply the given filter to all relays and return a queue that collects incoming events"""
-        relay_queues = []
-        async with self._subscription_lock:
-            for relay in self.relays:
-                if sub_id not in relay.subscriptions:
-                    relay_queues.append(await relay.subscribe(self.taskgroup, sub_id, *filters))
-                else:  # relay is already subscribed to this sub_id
-                    relay_queues.append(relay.subscriptions[sub_id].queue)
-
-            if sub_id not in self.subscriptions:  # create new output queue
-                output_queue = asyncio.Queue()
-                seen_events = set()
-                subscription = ManagerSubscription(
-                    monitor=await self.taskgroup.spawn(
-                        self.monitor_queues(
-                            relay_queues,
-                            output_queue,
-                            seen_events,
-                            only_stored,
-                        )
-                    ),
-                    filters=filters,
-                    output_queue=output_queue,
-                    seen_events=seen_events,
-                    only_stored=only_stored,
-                )
-                self.subscriptions[sub_id] = subscription
-            else:  # update existing subscription
-                subscription = self.subscriptions[sub_id]
-                subscription.monitor.cancel()  # stop the old monitoring task
-                output_queue = subscription.output_queue
-                subscription.monitor = await self.taskgroup.spawn(  # start a new monitoring task
-                    self.monitor_queues(
-                        relay_queues,
-                        output_queue,
-                        subscription.seen_events,
-                        subscription.only_stored,
-                    )
-                )
-        return output_queue
-
-    async def unsubscribe(self, sub_id: str):
-        async with self._subscription_lock:
-            await self.broadcast(self.relays, 'unsubscribe', sub_id)
-            if sub_id in self.subscriptions:
-                self.subscriptions[sub_id].monitor.cancel()
-                self.subscriptions.pop(sub_id, None)
-
-    async def update_relays(self, updated_relay_list: Iterable[str]) -> None:
-        """Dynamically update the relays of an existing Manager instance"""
-        if not self.connected:
-            raise NotInitialized("Manager is not connected")
-
-        changes: bool = False
-        updated_relay_list: Set[str] = set(normalize_url(url) for url in updated_relay_list)
-        self.log.debug(f"Updating relays, new list: {updated_relay_list}" )
-        # add relays that are not already connected
-        new_relays = []
-        for relay_url in updated_relay_list:
-            if relay_url in [relay.url for relay in self.relays]:
-                continue
-            new_relay = Relay(
-                relay_url,
-                origin=self._origin,
-                private_key=self._private_key,
-                log=self.log,
-                ssl_context=self._ssl_context,
-                proxy=self._proxy,
-                connect_timeout=self._connect_timeout)
-            new_relays.append(new_relay)
-        if new_relays:
-            changes = True
-            async with self._connectlock:
-                await self.broadcast(new_relays, 'connect', self.taskgroup)
-                connected_relays = [relay for relay in new_relays if relay.connected]
-                self.relays.extend(connected_relays)
-                self.log.info("Connected to %d out of %d new relays", len(connected_relays), len(new_relays))
-
-        # remove relays that are no longer in the updated list
-        remove_relays: List[Relay] = []
-        for relay in self.relays:
-            if relay.url not in updated_relay_list:
-                remove_relays.append(relay)
-        if remove_relays:
-            changes = True
-            async with self._connectlock:
-                await self.broadcast(remove_relays, 'close', self.taskgroup)
-                self.relays = [relay for relay in self.relays if relay not in remove_relays]
-                self.log.info("Removed %d relays", len(remove_relays))
-
-        # refresh subscriptions
-        if changes:
-            for sub_id, subscription in self.subscriptions.items():
-                await self.subscribe(sub_id, subscription.only_stored, *subscription.filters)
-
-    async def __aenter__(self):
-        await self.taskgroup.__aenter__()
-        await self.connect()
-        return self
-
-    async def __aexit__(self, ex_type, ex, tb):
-        await self.close()
-        await self.taskgroup.__aexit__(ex_type, ex, tb)
-
-    async def get_events(
+    def __init__(
         self,
-        *filters: dict[str, Any],
-        only_stored: bool = True,
-        single_event: bool = False,
-        filter_future_events_sec: Optional[int] = 3600,
-    ) -> AsyncGenerator[Event, None]:
-        """
-        Request events matching *filters from our connected relays.
-        *filters: dicts representing the <filtersX> json in NIP-01
-                  https://github.com/nostr-protocol/nips/blob/master/01.md#communication-between-clients-and-relays
-        only_stored: stops the subscription after the relays have sent all events they currently know
-                     of and will not keep waiting for future events.
-        """
-        sub_id = secrets.token_hex(4)
-        queue = await self.subscribe(sub_id, only_stored, *filters)
+        url: str,
+        *,
+        get_client_session: Callable[[], 'ClientSession'],
+        get_connect_timeout: Callable[[], float],
+        on_state_change: Callable[[], None] = lambda: None,
+        origin: str = 'aionostr',
+        auth_private_key: Optional[str] = None,
+        ssl_context: Optional['SSLContext'] = None,
+        log: Optional[logging.Logger] = None,
+    ):
+        self.url = normalize_url(url)
+        self.log = log or logging.getLogger(__name__)
+        self._get_client_session = get_client_session
+        self._get_connect_timeout = get_connect_timeout
+        self._on_state_change = on_state_change
+        self._origin = origin
+        self._auth_private_key = auth_private_key
+        self._ssl_context = ssl_context
+        self.connected = asyncio.Event()  # set once all subscriptions were (re-)sent
+        self.first_attempt_done = asyncio.Event()  # the first connection attempt succeeded or failed
+        self._subs = {}  # type: Dict[str, Tuple[Tuple[dict, ...], SubscriptionSink]]
+        self._pending_oks = {}  # type: Dict[str, asyncio.Future]
+        self._ws = None  # type: Optional[ClientWebSocketResponse]  # set while REQ/CLOSE can be sent
+        self._auth_key = None  # type: Optional[PrivateKey]  # random, per websocket
+        self._send_lock = asyncio.Lock()
+        self._supervisor = None  # type: Optional[asyncio.Task]
+        self._tasks = set()  # type: set[asyncio.Task]
+        self._closed = False
+        self._attempt = 0
+        self._in_backoff = False
+        self._wake_event = asyncio.Event()
+        self._last_wake = float('-inf')
+
+    def start(self) -> None:
+        assert self._supervisor is None and not self._closed
+        self._supervisor = asyncio.create_task(self._supervise())
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        tasks = [t for t in (self._supervisor, *self._tasks) if t is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    def wake(self) -> None:
+        """If we are waiting in backoff, try to connect right away (rate-limited)."""
+        if not self._in_backoff:
+            return
+        now = asyncio.get_running_loop().time()
+        if now - self._last_wake < self.WAKE_MIN_INTERVAL_SEC:
+            return
+        self._last_wake = now
+        self._wake_event.set()
+
+    async def restart(self) -> None:
+        """Abort whatever the supervisor is doing (backoff, connecting, connected) and reconnect now."""
+        if self._closed:
+            return
+        old = self._supervisor
         try:
-            while True:
-                # if only_stored is False we will wait forever on new events as we are also interested
-                # in receiving future events. If only_stored is True we will either wait until we
-                # got an EOSE from each relay (None) or until timeout.
-                event: Optional[Event] = await asyncio.wait_for(
-                    queue.get(),
-                    timeout=self.EOSE_TIMEOUT_SEC if only_stored else None,
-                )
-                if event is None:
-                    self.log.debug(f"received all stored events (EOSE).")
-                    return
-
-                # validate event: sigcheck already done in Event.__init__
-                assert event.sig is not None
-                # validate event: timestamp should not be in the future
-                if filter_future_events_sec is not None:
-                    if event.created_at > time.time() + filter_future_events_sec:
-                        self.log.debug(f"event {event.id} too far into future")
-                        continue
-                yield event
-                if single_event:
-                    break
-        except asyncio.TimeoutError:
-            self.log.debug(f"received all stored events (timeout).")
+            if old is not None:
+                old.cancel()
+                await asyncio.wait({old})
         finally:
-            # always clean up the subscription when exiting this context.
-            # the 'yield' raises GeneratorExit when this generator gets garbage collected after the
-            # consumer leaves it. https://peps.python.org/pep-0342/#specification-summary
-            await self.unsubscribe(sub_id)
-            self.log.debug(f"subscription {sub_id} closed")
+            if not self._closed and self._supervisor is old:
+                self._attempt = 0
+                self._supervisor = asyncio.create_task(self._supervise())
 
-class NotInitialized(Exception):
-    pass
+    def add_subscription(self, sub_id: str, filters: Sequence[dict], sink: SubscriptionSink) -> None:
+        self._subs[sub_id] = (tuple(filters), sink)
+        if (ws := self._ws) is not None:
+            self._spawn(self._send_req(sub_id, ws))
+        # otherwise the supervisor sends it once connected
 
+    def remove_subscription(self, sub_id: str) -> None:
+        if self._subs.pop(sub_id, None) is None:
+            return
+        if (ws := self._ws) is not None:
+            self._spawn(self._send_close(sub_id, ws))
+
+    async def publish(self, event: dict, timeout: float) -> PublishResult:
+        """Send the event and wait for the relay's OK."""
+        ws = self._ws
+        if ws is None or not self.connected.is_set():
+            return PublishResult(self.url, False, 'not connected')
+        event_id = event['id']
+        fut = self._pending_oks.get(event_id)
+        if fut is None:  # concurrent publishes of the same event share one OK
+            fut = self._pending_oks[event_id] = asyncio.get_running_loop().create_future()
+            try:
+                await self._send(["EVENT", event], ws=ws)
+            except Exception as e:
+                if not fut.done():
+                    fut.set_result((False, f'send failed: {e!r}'))
+        try:
+            await asyncio.wait_for(asyncio.shield(fut), timeout)
+        except asyncio.TimeoutError:
+            if not fut.done():
+                fut.set_result((False, 'timeout'))
+        finally:
+            if fut.done() and self._pending_oks.get(event_id) is fut:
+                del self._pending_oks[event_id]
+        accepted, message = fut.result()
+        return PublishResult(self.url, accepted, message)
+
+    # --- supervisor ---
+
+    async def _supervise(self) -> None:
+        loop = asyncio.get_running_loop()
+        while not self._closed:
+            try:
+                ws = await self._connect_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self.log.debug(f"{self.url}: connection attempt failed: {e!r}")
+                self.first_attempt_done.set()
+                await self._backoff()
+                continue
+            connected_at = loop.time()
+            try:
+                await self._on_open(ws)
+                self.first_attempt_done.set()
+                await self._receive_loop(ws)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self.log.debug(f"{self.url}: connection lost: {e!r}")
+            finally:
+                self.first_attempt_done.set()
+                self._on_socket_closed(ws)
+                await self._close_ws(ws)
+            if loop.time() - connected_at >= self.BACKOFF_RESET_AFTER_SEC:
+                self._attempt = 0
+            await self._backoff()
+
+    async def _connect_once(self) -> 'ClientWebSocketResponse':
+        client = self._get_client_session()
+        return await asyncio.wait_for(
+            client.ws_connect(
+                self.url,
+                origin=self._origin,
+                ssl=self._ssl_context if self._ssl_context is not None else True,
+                heartbeat=self.HEARTBEAT_SEC,
+            ),
+            timeout=self._get_connect_timeout(),
+        )
+
+    async def _on_open(self, ws: 'ClientWebSocketResponse') -> None:
+        # One synchronous step: every subscription added from now on sends its own REQ,
+        # every earlier one is in the snapshot. Never iterate self._subs across an await.
+        self._ws = ws
+        self._auth_key = None
+        snapshot = list(self._subs.items())
+        for sub_id, (filters, sink) in snapshot:
+            if sub_id not in self._subs:  # removed while we were replaying
+                continue
+            await self._send(["REQ", sub_id, *filters], ws=ws)
+            sink.on_req_sent(self.url)
+        self.connected.set()
+        self.log.info(f"connected to {self.url}")
+        self._on_state_change()
+
+    def _on_socket_closed(self, ws: 'ClientWebSocketResponse') -> None:
+        if self._ws is not ws:
+            return
+        self._ws = None
+        was_connected = self.connected.is_set()
+        self.connected.clear()
+        for fut in self._pending_oks.values():
+            if not fut.done():
+                fut.set_result((False, 'disconnected'))
+        self._pending_oks.clear()
+        for _filters, sink in list(self._subs.values()):
+            sink.on_disconnected(self.url)
+        if was_connected:
+            self.log.info(f"disconnected from {self.url}")
+        self._on_state_change()
+
+    async def _close_ws(self, ws: 'ClientWebSocketResponse') -> None:
+        try:
+            await asyncio.wait_for(ws.close(), self.CLOSE_TIMEOUT_SEC)
+        except Exception:
+            pass
+
+    async def _backoff(self) -> None:
+        self._attempt += 1
+        cap = min(self.BACKOFF_MAX_SEC, self.BACKOFF_BASE_SEC * 2 ** min(self._attempt, 16))
+        delay = random.uniform(min(self.BACKOFF_BASE_SEC, cap), cap)
+        self._wake_event.clear()
+        self._in_backoff = True
+        try:
+            await asyncio.wait_for(self._wake_event.wait(), delay)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            self._in_backoff = False
+
+    async def _receive_loop(self, ws: 'ClientWebSocketResponse') -> None:
+        while True:
+            msg = await ws.receive()
+            if msg.type == WSMsgType.TEXT:
+                try:
+                    self._handle_message(msg.data)
+                except Exception as e:
+                    # drop only this message: other consumers share this connection
+                    self.log.debug(f"{self.url}: dropping bad message: {e!r}")
+            elif msg.type == WSMsgType.BINARY:
+                pass
+            else:  # CLOSE, CLOSING, CLOSED, ERROR
+                return
+            await asyncio.sleep(self.DELAY_INC_MSG_PROCESSING_SLEEP)
+
+    def _handle_message(self, data: str) -> None:
+        if len(data) > self.MAX_MESSAGE_LEN:
+            self.log.debug(f"{self.url}: message too long: {len(data)}")
+            return
+        message = loads(data)
+        if not isinstance(message, list) or not message:
+            raise ValueError("message is not a non-empty list")
+        msg_type = message[0]
+        if msg_type == 'EVENT':
+            entry = self._subs.get(message[1])
+            if entry is not None:
+                # note: Event.from_json does basic validation and the (expensive) sigcheck
+                entry[1].on_event(self.url, Event.from_json(message[2]))
+        elif msg_type == 'EOSE':
+            entry = self._subs.get(message[1])
+            if entry is not None:
+                entry[1].on_eose(self.url)
+        elif msg_type == 'OK':
+            self._handle_ok(message)
+        elif msg_type == 'AUTH':
+            if not isinstance(message[1], str):
+                raise ValueError("malformed AUTH")
+            self._spawn(self._authenticate(message[1], self._ws))
+        elif msg_type == 'NOTICE':
+            self.log.debug(f"notice from {self.url}: {str(message[1])[:200]}")
+        else:
+            self.log.debug(f"unknown message from {self.url}: {data[:200]}")
+
+    def _handle_ok(self, message: list) -> None:
+        if len(message) < 3:
+            raise ValueError("malformed OK")
+        event_id, accepted = message[1], message[2]
+        reason = message[3] if len(message) > 3 else ''
+        if not (isinstance(event_id, str) and isinstance(accepted, bool) and isinstance(reason, str)):
+            raise ValueError("malformed OK")
+        fut = self._pending_oks.pop(event_id, None)
+        if fut is not None and not fut.done():
+            fut.set_result((accepted, reason))
+
+    async def _authenticate(self, challenge: str, ws: Optional['ClientWebSocketResponse']) -> None:
+        if ws is None:
+            return
+        key = self._auth_private_key
+        if key is None:
+            if self._auth_key is None:
+                self._auth_key = PrivateKey()
+            key = self._auth_key
+        auth_event = create_event(key, kind=AUTH_EVENT_KIND, tags=[['challenge', challenge], ['relay', self.url]])
+        await self._send(["AUTH", auth_event.to_json_object()], ws=ws)
+
+    async def _send(self, message: list, *, ws: 'ClientWebSocketResponse') -> None:
+        async with self._send_lock:
+            if ws is not self._ws or ws.closed:
+                raise ConnectionError(f"{self.url}: not connected")
+            await ws.send_str(dumps(message))
+
+    async def _send_req(self, sub_id: str, ws: 'ClientWebSocketResponse') -> None:
+        entry = self._subs.get(sub_id)
+        if entry is None:
+            return
+        await self._send(["REQ", sub_id, *entry[0]], ws=ws)
+        entry[1].on_req_sent(self.url)
+
+    async def _send_close(self, sub_id: str, ws: 'ClientWebSocketResponse') -> None:
+        try:
+            await asyncio.wait_for(self._send(["CLOSE", sub_id], ws=ws), self.CLOSE_TIMEOUT_SEC)
+        except Exception as e:
+            self.log.debug(f"{self.url}: could not send CLOSE: {e!r}")
+
+    def _spawn(self, coro) -> None:
+        if self._closed:
+            coro.close()
+            return
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._on_task_done)
+
+    def _on_task_done(self, task: asyncio.Task) -> None:
+        self._tasks.discard(task)
+        if task.cancelled() or task.exception() is None:
+            return
+        exc = task.exception()
+        if isinstance(exc, ConnectionError):
+            self.log.debug(f"{self.url}: {exc!r}")
+        else:
+            self.log.warning(f"{self.url}: background task failed", exc_info=exc)
