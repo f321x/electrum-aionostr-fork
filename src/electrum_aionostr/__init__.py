@@ -7,6 +7,7 @@ import time
 from typing import Optional, List, Any
 
 from .relay import Relay, PublishResult, PublishError
+from .pool import RelayPool, NostrSession, RelayInfo, PoolClosed, SessionClosed
 
 
 async def get_anything(anything:str, relays=None, verbose=False, stream=False, origin='aionostr', private_key=None):
