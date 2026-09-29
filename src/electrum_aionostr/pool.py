@@ -535,12 +535,16 @@ class Manager:
         async with self._connect_lock:
             if self.connected:
                 return
-            self._session = self._pool.open_session(name='manager', use_default_relays=False, extra_relays=self._relay_urls)
+            if self._session is None:
+                self._session = self._pool.open_session(
+                    name='manager', use_default_relays=False, extra_relays=self._relay_urls)
             waiters = [asyncio.ensure_future(self._pool._relays[url].first_attempt_done.wait())
                        for url in self._session.relays]
-            if waiters:
-                _done, pending = await asyncio.wait(waiters, timeout=self._pool.connect_timeout)
-                for waiter in pending:
+            try:
+                if waiters:
+                    await asyncio.wait(waiters, timeout=self._pool.connect_timeout)
+            finally:
+                for waiter in waiters:
                     waiter.cancel()
             self.connected = True
             self.log.info("Connected to %d out of %d relays", len(self._session.connected_relays()), len(waiters))
@@ -550,7 +554,11 @@ class Manager:
         self.connected = False
 
     async def __aenter__(self) -> 'Manager':
-        await self.connect()
+        try:
+            await self.connect()
+        except BaseException:
+            await self.close()  # __aexit__ does not run if __aenter__ raises
+            raise
         return self
 
     async def __aexit__(self, ex_type, ex, tb) -> None:
