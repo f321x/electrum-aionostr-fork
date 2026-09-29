@@ -205,6 +205,8 @@ class Relay:
             except Exception as e:
                 self.log.debug(f"{self.url}: connection attempt failed: {e!r}")
                 self.first_attempt_done.set()
+                if superseded():
+                    return
                 await self._backoff()
                 continue
             if superseded():
@@ -227,6 +229,8 @@ class Relay:
                     await self._close_ws(ws)
             if loop.time() - connected_at >= self.BACKOFF_RESET_AFTER_SEC:
                 self._attempt = 0
+            if superseded():
+                return
             await self._backoff()
 
     async def _connect_once(self) -> 'ClientWebSocketResponse':

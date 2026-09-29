@@ -191,6 +191,8 @@ class NostrSession:
         Publish to all relays of this session (or the given subset of them), including relays
         that connect before the deadline. Returns once the first relay accepted the event.
         Raises PublishError if none did within `timeout` (default: the pool's connect_timeout).
+        Publishing continues in the background until the deadline, also to relays that leave
+        this session's relay set (or after the session closed) in the meantime.
         """
         self._check_open()
         event_json = event.to_json_object() if isinstance(event, Event) else dict(event)
@@ -466,6 +468,8 @@ class RelayPool:
         event.set()
 
     def _valid_urls(self, urls: Iterable[str]) -> frozenset:
+        if isinstance(urls, str):
+            raise TypeError("expected an iterable of relay urls, not a str")
         valid = set()
         for url in urls:
             if not is_valid_relay_url(url):
