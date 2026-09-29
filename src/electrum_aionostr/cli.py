@@ -198,7 +198,7 @@ async def mirror(anything, relays, target, verbose, since):
         count = 0
         while True:
             event = await result_queue.get()
-            await man.add_event(event, check_response=True)
+            await man.add_event(event)
             count += 1
             if verbose:
                 click.echo(f'{event.id} from {event.pubkey}')

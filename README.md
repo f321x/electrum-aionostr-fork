@@ -36,6 +36,20 @@ $ aionostr send --kind 1 --content test --private-key <privatekey>
 $ aionostr mirror -r wss://source.relay -t wss://target.relay --verbose '{"kinds": [4]}'
 ```
 
+* Share relay connections between several consumers:
+
+```python
+from electrum_aionostr import RelayPool, create_event
+from electrum_aionostr.key import PrivateKey
+
+private_key = PrivateKey()
+async with RelayPool() as pool:
+    pool.set_default_relays(['wss://nos.lol', 'wss://nostr.mom'])
+    session = pool.open_session(name='example', extra_relays=['wss://relay.damus.io'])
+    await session.publish(create_event(private_key, kind=1, content='hello'))
+    async for event in session.get_events({'kinds': [1], 'limit': 10}):
+        print(event)
+```
 
 Set environment variables:
 

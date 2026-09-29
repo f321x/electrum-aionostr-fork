@@ -1,13 +1,14 @@
 """Top-level package for aionostr."""
 
 __author__ = """The Electrum Developers"""
-__version__ = '0.1.0'
+__version__ = '0.2.0'
 
 import time
 from typing import Optional, List, Any
 
+from .event import Event, create_event
 from .relay import Relay, PublishResult, PublishError
-from .pool import RelayPool, NostrSession, RelayInfo, PoolClosed, SessionClosed
+from .pool import RelayPool, NostrSession, Manager, RelayInfo, PoolClosed, SessionClosed, NotInitialized
 
 
 async def get_anything(anything:str, relays=None, verbose=False, stream=False, origin='aionostr', private_key=None):
@@ -89,31 +90,20 @@ async def _add_event(manager, event:dict=None, private_key='', kind=1, pubkey=''
     """
     if not event:
         from .key import PrivateKey
-        from .event import Event
         from .util import from_nip19
-        created_at = created_at or int(time.time())
-        tags = tags or []
         if not private_key:
             raise Exception("Missing private key")
-
         if private_key.startswith('nsec'):
             private_key = from_nip19(private_key)['object'].hex()
         prikey = PrivateKey(bytes.fromhex(private_key))
-
-        if not pubkey:
-            pubkey = prikey.public_key.hex()
+        tags = list(tags or [])
         if direct_message:
             dm_pubkey = from_nip19(direct_message)['object'].hex() if direct_message.startswith('npub') else direct_message
             tags.append(['p', dm_pubkey])
             kind = 4
             content = prikey.encrypt_message(content, dm_pubkey)
-        event = Event(pubkey=pubkey, content=content, created_at=created_at, tags=tags, kind=kind)
-        event = event.sign(prikey.hex())
-        event_id = event.id
-    else:
-        event_id = event['id']
-    result = await manager.add_event(event)
-    return event_id
+        event = create_event(prikey, kind=kind, content=content, tags=tags, created_at=created_at)
+    return await manager.add_event(event)
 
 async def add_event(
     relays,

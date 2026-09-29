@@ -1,5 +1,18 @@
 # Release History / Changelog
 
+* **Release v0.2.0 (unreleased)**
+
+    - new `RelayPool` / `NostrSession` API: one connection per relay shared by all
+      sessions of a process, per-session relay sets, idle relays linger before closing
+    - `Relay` rewritten: one supervisor task per connection with reconnect backoff,
+      subscriptions survive reconnects, consumers can never block the connection,
+      malformed messages are dropped without stalling it, heartbeats detect dead sockets
+    - publishing reports per-relay results and raises `PublishError` if no relay accepted
+    - NIP-42 AUTH uses a random key per connection unless one is configured
+    - `Manager` is now a thin wrapper around `RelayPool` (breaking: its internals changed)
+    - add `create_event` helper; `aionostr mirror` and `aionostr bench` work again
+    - dependencies: `aiorpcx` is no longer required
+
 * **Release v0.1.0 (2025-12-11)**
 
     - Event class: minor API changes, most importantly Event is now immutable (#21)

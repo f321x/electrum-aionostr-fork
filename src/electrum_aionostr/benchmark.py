@@ -18,7 +18,8 @@ import logging
 
 from .event import Event
 from .key import PrivateKey
-from .relay import Relay, loads, dumps
+from .pool import RelayPool
+from .relay import dumps
 
 
 class catchtime:
@@ -56,13 +57,14 @@ def make_events(num_events):
 
 async def adds_per_second(url, num_events=100):
     events = make_events(num_events)
-    async with ClientSession() as client:
-        relay = Relay(url, client=client)
-        async with relay:
-            with catchtime() as timer:
-                for e in events:
-                    await relay.add_event(e, check_response=True)
-                    timer += 1
+    async with RelayPool(linger_sec=0) as pool:
+        session = pool.open_session(use_default_relays=False, extra_relays=[url])
+        if not await session.wait_connected(timeout=10):
+            raise Exception(f"could not connect to {url}")
+        with catchtime() as timer:
+            for e in events:
+                await session.publish(e)
+                timer += 1
     print(f"\tAdd: took {timer.duration:.2f} seconds. {timer.throughput():.1f}/sec")
     return timer.throughput()
 

@@ -488,3 +488,94 @@ class RelayPool:
     def _check_open(self) -> None:
         if self._closed:
             raise PoolClosed()
+
+
+class NotInitialized(Exception):
+    pass
+
+
+class Manager:
+    """
+    Compatibility wrapper around a private RelayPool with a single session: the relays given
+    here, no default relays, and connections closed as soon as they are not used any more.
+    """
+
+    def __init__(
+        self,
+        relays: Optional[Iterable[str]] = None,
+        origin: Optional[str] = 'aionostr',
+        private_key: Optional[str] = None,
+        log: Optional[logging.Logger] = None,
+        ssl_context: Optional['SSLContext'] = None,
+        proxy: Optional['ProxyConnector'] = None,
+        connect_timeout: Optional[float] = None,
+    ):
+        self.log = log or logging.getLogger(__name__)
+        self._pool = RelayPool(
+            origin=origin or 'aionostr',
+            log=self.log,
+            ssl_context=ssl_context,
+            proxy=proxy,
+            connect_timeout=connect_timeout or (10 if proxy else 5),
+            linger_sec=0,
+            auth_private_key=private_key or None,
+        )
+        self._relay_urls = sorted(self._pool._valid_urls(relays or []))
+        self._session = None  # type: Optional[NostrSession]
+        self._connect_lock = asyncio.Lock()
+        self.connected = False
+
+    @property
+    def relays(self) -> list:
+        urls = sorted(self._session.relays) if self._session is not None else self._relay_urls
+        return [RelayInfo(url, self._pool._is_connected(url)) for url in urls]
+
+    async def connect(self) -> None:
+        """Returns once every relay connected or failed its first attempt (bounded by connect_timeout)."""
+        async with self._connect_lock:
+            if self.connected:
+                return
+            self._session = self._pool.open_session(name='manager', use_default_relays=False, extra_relays=self._relay_urls)
+            waiters = [asyncio.ensure_future(self._pool._relays[url].first_attempt_done.wait())
+                       for url in self._session.relays]
+            if waiters:
+                _done, pending = await asyncio.wait(waiters, timeout=self._pool.connect_timeout)
+                for waiter in pending:
+                    waiter.cancel()
+            self.connected = True
+            self.log.info("Connected to %d out of %d relays", len(self._session.connected_relays()), len(waiters))
+
+    async def close(self) -> None:
+        await self._pool.close()
+        self.connected = False
+
+    async def __aenter__(self) -> 'Manager':
+        await self.connect()
+        return self
+
+    async def __aexit__(self, ex_type, ex, tb) -> None:
+        await self.close()
+
+    async def get_events(
+        self,
+        *filters: dict,
+        only_stored: bool = True,
+        single_event: bool = False,
+        filter_future_events_sec: Optional[int] = 3600,
+    ) -> AsyncGenerator[Event, None]:
+        await self.connect()
+        async for event in self._session.get_events(
+                *filters, only_stored=only_stored, single_event=single_event,
+                filter_future_events_sec=filter_future_events_sec):
+            yield event
+
+    async def add_event(self, event: Union[Event, dict]) -> str:
+        """Publish the event, returns its id. Raises PublishError if no relay accepted it."""
+        await self.connect()
+        await self._session.publish(event)
+        return event.id if isinstance(event, Event) else event['id']
+
+    async def update_relays(self, relays: Iterable[str]) -> None:
+        if not self.connected:
+            raise NotInitialized("Manager is not connected")
+        await self._session.set_extra_relays(relays)
