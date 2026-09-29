@@ -1,3 +1,5 @@
+import urllib.parse
+
 from .key import PublicKey, PrivateKey, bech32
 
 NIP19_PREFIXES = ('npub', 'nsec', 'note', 'nprofile', 'nevent', 'nrelay', 'nostr:', 'naddr')
@@ -103,3 +105,22 @@ def normalize_url(url: str) -> str:
     if not stripped_url.startswith(('ws://', 'wss://')):
         stripped_url = 'wss://' + stripped_url
     return stripped_url
+
+
+def is_valid_relay_url(url: str) -> bool:
+    """Whether url (as given by a user or a peer, before normalize_url) is a ws:// or wss:// URL
+    with a host. Bare hostnames are accepted, normalize_url() prefixes them with wss://."""
+    if not isinstance(url, str):
+        return False
+    url = normalize_url(url)
+    if any(c.isspace() for c in url):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(url)
+        parts.port  # raises ValueError for an invalid port
+    except ValueError:
+        return False
+    if parts.scheme not in ('ws', 'wss') or not parts.hostname:
+        return False
+    # e.g. 'http://host' would have been turned into 'wss://http://host'
+    return '://' not in url[len(parts.scheme) + 3:]

@@ -7,9 +7,11 @@ import time
 import functools
 from enum import IntEnum
 from hashlib import sha256
-from typing import Optional
+from typing import Optional, Union
 
 from electrum_ecc import ECPrivkey, ECPubkey
+
+from .key import PrivateKey
 
 
 try:
@@ -232,3 +234,33 @@ class Event:
             content=d["content"],
             sig=sig,
         )
+
+
+def create_event(
+    private_key: Union[str, bytes, PrivateKey],
+    *,
+    kind: int,
+    content: str = '',
+    tags: Optional[list[list[str]]] = None,
+    created_at: Optional[int] = None,
+) -> Event:
+    """Build and sign an event. private_key: hex or nsec str, 32 raw bytes, or a PrivateKey."""
+    if isinstance(private_key, PrivateKey):
+        privkey_hex = private_key.hex()
+    elif isinstance(private_key, bytes):
+        privkey_hex = private_key.hex()
+    elif isinstance(private_key, str) and private_key.startswith('nsec'):
+        privkey_hex = PrivateKey.from_nsec(private_key).hex()
+    elif isinstance(private_key, str):
+        privkey_hex = private_key
+    else:
+        raise TypeError(f"unsupported private key type: {type(private_key)}")
+    pubkey = ECPrivkey(bytes.fromhex(privkey_hex)).get_public_key_bytes()[1:].hex()
+    event = Event(
+        pubkey=pubkey,
+        kind=kind,
+        content=content,
+        tags=[list(tag) for tag in tags] if tags else [],
+        created_at=created_at if created_at is not None else int(time.time()),
+    )
+    return event.sign(privkey_hex)

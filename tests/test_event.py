@@ -3,7 +3,7 @@ import unittest
 import os
 import time
 
-from electrum_aionostr.event import Event, InvalidEvent
+from electrum_aionostr.event import Event, InvalidEvent, create_event
 from electrum_aionostr.key import PrivateKey
 
 class TestEvent(unittest.TestCase):
@@ -73,3 +73,11 @@ class TestEvent(unittest.TestCase):
 
         self.assertTrue(event.is_expired())
         self.assertEqual(event.expires_at(), expiration_time)
+
+    def test_create_event_accepts_all_private_key_formats(self):
+        key = PrivateKey()
+        for private_key in (key, key.hex(), key.raw_secret, key.bech32()):
+            event = create_event(private_key, kind=4, content='hi', tags=[['p', 'ab' * 32]], created_at=1)
+            self.assertEqual(key.public_key.hex(), event.pubkey)
+            self.assertEqual((4, 'hi', [['p', 'ab' * 32]], 1), (event.kind, event.content, event.tags, event.created_at))
+            self.assertEqual(event, Event.from_json(event.to_json_object()))  # sigcheck passes
